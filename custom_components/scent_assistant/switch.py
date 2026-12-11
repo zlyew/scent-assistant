@@ -37,6 +37,9 @@ async def async_setup_entry(
     if device.supports_power:
         entities.append(DiffuserPowerSwitch(device, entry))
 
+    # Hone Aroma ambient light lives in select.py as a light-mode select
+    # (off/on/breath), superseding a plain on/off lamp switch.
+
     is_cloud = entry.data.get("connection_mode") == "cloud"
     if not is_cloud:
         add_when_present(
@@ -90,7 +93,7 @@ def _add_ak_lock_and_lamp(
     device: ScentDiffuserDevice,
     entities: list[SwitchEntity],
 ) -> None:
-    """Child lock and Lamp for AK units, except the CY firmware.
+    """Child lock, lamp and fan for AK units, except the CY firmware.
 
     CY units report `4D <power> FF`: the mask is always FF, so neither bit
     can be read, and their app shows neither control (#69). The firmware is
@@ -98,7 +101,13 @@ def _add_ak_lock_and_lamp(
     and removed once a unit turns out to be CY; that is remembered in the
     config entry, and they are not created again.
     """
-    unique_ids = {f"{device.unique_id}_lock", f"{device.unique_id}_lamp"}
+    # Fan goes too: the CY units in the field are pure diffusers
+    # (Kirona Luna) with no fan wired up at all.
+    unique_ids = {
+        f"{device.unique_id}_lock",
+        f"{device.unique_id}_lamp",
+        f"{device.unique_id}_fan",
+    }
 
     def remove_registered() -> None:
         registry = er.async_get(hass)

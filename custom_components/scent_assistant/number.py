@@ -29,7 +29,9 @@ async def async_setup_entry(
     """Set up number entities."""
     device: ScentDiffuserDevice = hass.data[DOMAIN][entry.entry_id]
 
-    if device.device_type == DeviceType.SCENTIMENT:
+    if device.device_type in (DeviceType.SCENTIMENT, DeviceType.HONE_AROMA):
+        # Scent Mate: intensity 1-3 via @BLE02<L|M|H>*; work/pause durations
+        # are schedule-slot fields there and aren't confirmed over the wire.
         async_add_entities([ScentimentLevelNumber(device, entry)])
         return
     # Aromasound: a continuous ultrasonic mist, no work/pause cycle.
@@ -277,9 +279,15 @@ class ScentMarketingIntensityNumber(NumberEntity):
     _attr_name = "Intensity"
     _attr_icon = "mdi:speedometer"
     _attr_native_min_value = 0
-    _attr_native_max_value = 20
     _attr_native_step = 1
     _attr_mode = NumberMode.SLIDER
+
+    @property
+    def native_max_value(self) -> float:
+        # Grade ceiling from the unit's slot-1 capability byte when known
+        # (Kirona Luna reports 3), else the protocol-version default.
+        proto = getattr(self._device, "_protocol", None)
+        return float(getattr(proto, "v2_max_grade", None) or 20)
 
     def __init__(self, device: ScentDiffuserDevice, entry: ConfigEntry) -> None:
         self._device = device

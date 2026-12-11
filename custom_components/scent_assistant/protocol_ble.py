@@ -105,6 +105,10 @@ from .const import (
     AL_FAN_ON_VALUE, AL_FAN_OFF_VALUE,
     AL_SLOT_DISABLED,
     AL_PHASE_IDLE, AL_PHASE_SPRAYING, AL_PHASE_PAUSED,
+    HONE_AROMA_SERVICE_UUID, HONE_AROMA_CHAR_WRITE_UUID, HONE_AROMA_CHAR_NOTIFY_UUID,
+    HONE_AROMA_HEARTBEAT, HONE_AROMA_CMD_POWER_OFF, HONE_AROMA_CMD_POWER_ON,
+    HONE_AROMA_CMD_LIGHT_OFF, HONE_AROMA_CMD_LIGHT_ON, HONE_AROMA_CMD_LIGHT_BREATH,
+    HONE_AROMA_CMD_INTENSITY_FMT, HONE_AROMA_CMD_REFRESH, HONE_AROMA_MFR_ID,
 )
 
 import json
@@ -184,6 +188,7 @@ class DiffuserState:
     # days-remaining in Level mode (Custom mode has the live work/pause).
     grade_table: list | None = None
     light_on: bool | None = None       # auxiliary LED state
+    light_mode: str | None = None      # "off"/"on"/"breath" (Hone Aroma)
     device_name: str | None = None     # user-set device name (DP 6)
     password_required: bool | None = None  # GW / Scent Tech device demands password auth
     # Scent Tech: the device's timer records keyed by 1-based slot, as
@@ -1405,6 +1410,9 @@ class ScentMarketingAkProtocol(BleProtocol):
         # Every slot as last read: index -> dict(enabled, start_hour,
         # start_minute, end_hour, end_minute, mask, grade, work, pause).
         self._v2_slots: dict[int, dict] = {}
+        # Raw 0x83 slot read-back, kept for the dialect verify/fallback in
+        # the device manager (Kirona Luna ignores V3 schedule frames).
+        self._last_slot_read: bytes | None = None
 
     # ------------------------------------------------------------------
     # Login handshake (must complete before any other write)
@@ -1437,6 +1445,10 @@ class ScentMarketingAkProtocol(BleProtocol):
     def reset_login_state(self) -> None:
         """Called by the device manager before each fresh BLE connect."""
         self._v3_mode = None
+        # Slot read-backs only mean something from the current session: CY
+        # sessions ignore 0x83 reads entirely, and a stale frame would make
+        # the dialect verify retry against the wrong stored grade.
+        self._last_slot_read = None
 
     def build_login_primary(self) -> bytes:
         """0x8F + ASCII '8888' — the default app PIN, required before any
@@ -1994,6 +2006,7 @@ class ScentMarketingAkProtocol(BleProtocol):
             # currently don't surface as separate state.
             index = data[1] & 0x0F
             enabled = bool(data[1] & 0x10)
+            self._last_slot_read = bytes(data)
             work = pause = None
             if len(data) >= 19:
                 # app: customWork = bytes 15..16, customStop = bytes 17..18
@@ -3995,6 +4008,8 @@ def get_protocol(
         return AromasoundProtocol(aromasound_model(name))
     elif device_type == DeviceType.AFT_AROMA:
         return AftAromaProtocol(pin=aft_pin, managed_slot=aft_slot)
+    elif device_type == DeviceType.HONE_AROMA:
+        return HoneAromaProtocol()
     raise ValueError(f"Unknown device type: {device_type}")
 
 
@@ -4097,6 +4112,9 @@ def detect_device_type(
     if _detect_ai_diffuser(advertisement_data):
         return DeviceType.AI_DIFFUSER
 
+    if _detect_hone_aroma(advertisement_data):
+        return DeviceType.HONE_AROMA
+
     parts = ble_name.split(".") if ble_name else []
     if len(parts) > 1 and parts[1] in AL_NAME_CODES:
         return DeviceType.AROMA_LINK
@@ -4111,6 +4129,21 @@ def detect_device_type(
             if lowered.startswith(pattern.lower()):
                 return dtype
     return None
+
+
+def _detect_hone_aroma(advertisement_data) -> bool:
+    """Match a Purohouse "Scent Mate" unit (Hone Aroma pillar ("Diffuser-A8"), vendor app "Scent Mate").
+
+    The unit advertises company ID 0x05D6 (1494) and a "Diffuser-A8"-style
+    local name; either key works, the name as a fallback for advs without
+    manufacturer data.
+    """
+    if advertisement_data is None:
+        return False
+    mfr_data = getattr(advertisement_data, "manufacturer_data", None) or {}
+    if HONE_AROMA_MFR_ID in mfr_data:
+        return True
+    return (getattr(advertisement_data, "local_name", None) or "").lower().startswith("diffuser-")
 
 
 def _detect_aft_aroma(advertisement_data) -> bool:
@@ -4182,3 +4215,168 @@ def classify_gatt(characteristics: dict[str, set[str]]) -> DeviceType | None:
     # and a match would send them PIN frames. Real units are recognised by
     # their B717..BA17 advertisement.
     return None
+
+
+# ---------------------------------------------------------------------------
+# Purohouse "Scent Mate" (Hone Aroma pillar ("Diffuser-A8"), vendor app "Scent Mate") — ASCII @BLE protocol
+# ---------------------------------------------------------------------------
+
+class HoneAromaProtocol(BleProtocol):
+    """Purohouse "Scent Mate" vendor app family (Hone Aroma / Diffuser-A8 units).
+
+    Commands and status frames are plain ASCII strings terminated with "*".
+    Writes go to ff02, notifications arrive on ff01. The vendor app (APK
+    com.purohouse.scentmate, k2/e.java) sends power-on as a three-frame
+    sequence; wire_chunks expands the on-frame into it so the generic write
+    path emits all three. Verified live 2026-12-11 against a Hone Aroma
+    pillar: power, light and the "@BLE02M*" intensity echo all confirmed.
+    """
+
+    device_type = DeviceType.HONE_AROMA
+    service_uuid = HONE_AROMA_SERVICE_UUID
+    write_char_uuid = HONE_AROMA_CHAR_WRITE_UUID
+    notify_char_uuid = HONE_AROMA_CHAR_NOTIFY_UUID
+    # The unit never pushes its charge state, so a timed refresh is the
+    # only way the battery sensor stays alive. The refresh connects for a
+    # single query and releases the link after idle — the phone app stays
+    # usable between ticks.
+    periodic_refresh = True
+
+    _INTENSITY_LETTERS = {"L": 1, "M": 2, "H": 3}
+    _LIGHT_MODES = {
+        HONE_AROMA_CMD_LIGHT_OFF: "off",
+        HONE_AROMA_CMD_LIGHT_ON: "on",
+        HONE_AROMA_CMD_LIGHT_BREATH: "breath",
+    }
+
+    def build_power(self, on: bool) -> bytes:
+        if on:
+            return HONE_AROMA_CMD_POWER_ON[0].encode("ascii")
+        return HONE_AROMA_CMD_POWER_OFF.encode("ascii")
+
+    def wire_chunks(self, frame: bytes) -> list[bytes]:
+        # The vendor app sends power-on as "@BLE001*" + "@BLE02C*" +
+        # "@BLE043*" (~300 ms apart). Expand the single on-frame into the
+        # sequence so the generic chunked write path sends all three.
+        if frame == HONE_AROMA_CMD_POWER_ON[0].encode("ascii"):
+            return [c.encode("ascii") for c in HONE_AROMA_CMD_POWER_ON]
+        return [frame]
+
+    def build_query(self) -> bytes:
+        # The only meaningful read: "@BLE05*" draws the battery/charge
+        # status frame; the vendor app's deferred refresh runnable
+        # (@BLE12*) answers with an opaque digit.
+        return b"@BLE05*"
+
+    def build_light(self, on: bool) -> bytes:
+        return (
+            HONE_AROMA_CMD_LIGHT_ON if on else HONE_AROMA_CMD_LIGHT_OFF
+        ).encode("ascii")
+
+    def build_read_schedule_queries(self) -> list[bytes]:
+        # "@BLE08<day>*" makes the unit answer with a "@BLE07<day>" dump
+        # (vendor setTiming() loop); that is the schedule read-back.
+        return [f"@BLE08{n}*".encode("ascii") for n in range(7)]
+
+    def build_time_sync(self, now: datetime | None = None) -> bytes | None:
+        # Vendor builder (k2/e.java, jadx 1.5.7): "@BLE09" + year, month,
+        # day, hour, minute, second as decimal ASCII (2-digit padded,
+        # year 4-digit) + "*". Schedules are time-of-day based, so the
+        # device clock matters.
+        now = now or datetime.now()
+        return (
+            "@BLE09"
+            + f"{now.year:04d}{now.month:02d}{now.day:02d}"
+            + f"{now.hour:02d}{now.minute:02d}{now.second:02d}"
+            + "*"
+        ).encode("ascii")
+
+    def build_light_mode(self, mode: str) -> bytes:
+        return {
+            "off": HONE_AROMA_CMD_LIGHT_OFF,
+            "on": HONE_AROMA_CMD_LIGHT_ON,
+            "breath": HONE_AROMA_CMD_LIGHT_BREATH,
+        }[mode].encode("ascii")
+
+    def build_intensity(self, level: int) -> bytes:
+        letter = {1: "L", 2: "M", 3: "H"}.get(level)
+        if letter is None:
+            raise ValueError(f"intensity must be 1-3, got {level!r}")
+        return HONE_AROMA_CMD_INTENSITY_FMT.format(letter).encode("ascii")
+
+    # -- parsing -----------------------------------------------------------
+
+    def parse_notification(self, data: bytes) -> dict:
+        try:
+            text = data.decode("ascii").strip()
+        except UnicodeDecodeError:
+            return {}
+        if not text.startswith("@BLE"):
+            return {}
+        if text == HONE_AROMA_HEARTBEAT:
+            return {}  # idle keep-alive; carries no state
+        if text.startswith("@BLE05") and len(text) >= 7:
+            # Battery/charge status: "@BLE05<charge><pct>*", charge 0=discharge,
+            # 1=charging, 2=full. Query replies omit the pct ("@BLE050*");
+            # app-session pushes carry it ("@BLE050088*").
+            out: dict = {"has_battery": True}
+            charge = {"0": "discharging", "1": "charging", "2": "full"}.get(text[6])
+            if charge is not None:
+                out["charge_state"] = charge
+            if len(text) >= 11 and text[7:10].isdigit():
+                out["battery"] = int(text[7:10])
+            return out
+        if text.startswith("@BLE03") and len(text) == 8 and text[6] in "012":
+            # Ambient-light state push: "@BLE03<0|1|2>*" (0 off, 1 on,
+            # 2 breathe) — vendor status dispatcher case 3.
+            mode = {"0": "off", "1": "on", "2": "breath"}[text[6]]
+            return {"light_on": mode != "off", "light_mode": mode}
+        if text.startswith("@BLE07"):
+            return self._parse_schedule_dump(text)
+        if text.startswith("@BLE02") and text.endswith("*") and len(text) == 8:
+            level = self._INTENSITY_LETTERS.get(text[6])
+            return {"level": level} if level is not None else {}
+        if text == HONE_AROMA_CMD_POWER_OFF:
+            return {"power": False, "phase": "off"}
+        if text.startswith("@BLE001"):
+            return {"power": True, "phase": "idle"}
+        mode = self._LIGHT_MODES.get(text)
+        if mode is not None:
+            return {"light_on": mode != "off", "light_mode": mode}
+        return {}
+
+    def _parse_schedule_dump(self, text: str) -> dict:
+        """Parse a "@BLE07…" schedule dump (vendor k2/e.java f(byte[])).
+
+        Layout after the prefix: one count digit at index 13, then count
+        10-char slots of [8|0 enabled][1|2|3 grade][HH][MM][HH][MM] in hex.
+        """
+        if len(text) < 15:
+            return {}
+        try:
+            count = int(text[13:14], 10)
+        except ValueError:
+            return {}
+        slots = []
+        index = 14
+        for _ in range(count):
+            if len(text) < index + 10:
+                break
+            chunk = text[index:index + 10]
+            index += 10
+            grade = int(chunk[1], 16) if chunk[1] in "123" else 1
+            slots.append(
+                ScheduleSlot(
+                    enabled=chunk[0] == "8",
+                    concentration=grade,
+                    start_hour=int(chunk[2:4], 16),
+                    start_minute=int(chunk[4:6], 16),
+                    end_hour=int(chunk[6:8], 16),
+                    end_minute=int(chunk[8:10], 16),
+                )
+            )
+        if not slots:
+            return {}
+        enabled = any(s.enabled for s in slots)
+        setup = ScheduleSetup(index=0, enabled=enabled, slots=slots)
+        return {"schedules": [setup], "schedule_enabled": enabled}

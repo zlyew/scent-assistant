@@ -62,6 +62,8 @@ async def async_setup_entry(
     # safe to register for the whole AK family (V2 simply never exposes it).
     if device.device_type == DeviceType.SCENT_MARKETING_AK:
         entities.append(ScheduleModeSelect(device, entry))
+    if device.device_type == DeviceType.HONE_AROMA:
+        entities.append(HoneAromaLightModeSelect(device, entry))
     if device.device_type == DeviceType.SCENT_TECH:
         entities.extend(ScentTechTimerDays(device, slot) for slot in TIMER_SLOTS)
     # AI-Diffuser: the app's six "Modes"; Aromely multi-schedule units: the
@@ -227,6 +229,42 @@ class AromasoundMistTimerSelect(_AromasoundSelect):
 
 AROMASOUND_MODE_CONTINUOUS = "continuous"
 AROMASOUND_MODE_INTERMITTENT = "intermittent"
+
+
+class HoneAromaLightModeSelect(SelectEntity):
+    """Ambient light mode: off / on / breathing (Hone Aroma @BLE04x)."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Light mode"
+    _attr_icon = "mdi:lamp"
+    _attr_options = ["off", "on", "breath"]
+
+    def __init__(self, device: ScentDiffuserDevice, entry: ConfigEntry) -> None:
+        self._device = device
+        self._attr_unique_id = f"{device.unique_id}_light_mode"
+        self._attr_device_info = {
+            "identifiers": {(DOMAIN, device.unique_id)},
+        }
+        device.register_state_callback(self._on_state_update)
+
+    def _on_state_update(self) -> None:
+        if self.hass is None:
+            return
+        self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        return self._device.available
+
+    @property
+    def current_option(self) -> str | None:
+        return self._device.state.light_mode
+
+    async def async_select_option(self, option: str) -> None:
+        if not await self._device.set_light_mode(option):
+            raise HomeAssistantError(
+                f"Couldn't set the light mode on {self._device.name}"
+            )
 
 
 class AromasoundMistModeSelect(_AromasoundSelect):

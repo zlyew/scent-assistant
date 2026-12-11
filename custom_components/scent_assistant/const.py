@@ -19,6 +19,7 @@ class DeviceType(StrEnum):
     AI_DIFFUSER = "ai_diffuser"                        # AI-Diffuser app (com.lm.aidiffuser), Telink 1910/2b10, JSON-wrapped FE EF frames
     AROMASOUND = "aromasound"                          # Bigben Aromasound app (com.sjty.drone): Lilywood, Kumo, Fuji… ultrasonic diffusers, AE00/AE01/AE02
     AFT_AROMA = "aft_aroma"                            # AFT Aroma app (AF-05S…; FFF0, FFF3 write / FFF4 notify, BC/CC frames)
+    HONE_AROMA = "hone_aroma"                          # Purohouse "Scent Mate" app (com.purohouse.scentmate); Hone Aroma / Diffuser-A8 units; ASCII @BLEnnn* text protocol on FF00 (ff02 write / ff01 notify)
 
 
 # ---------------------------------------------------------------------------
@@ -457,6 +458,9 @@ BLE_NAME_PATTERNS = {
     # It speaks the same FFE0 55-framed protocol, but advertises neither
     # the AF30 service nor "AroMax" in its manufacturer data.
     DeviceType.AROMELY_ARO_MAX: ["DiffuserAroMax", "DiffuserAro", "YGZK-XXJ-"],
+    # "Diffuser-" — Purohouse Scent Mate units (Hone Aroma pillar advertises
+    # as "Diffuser-A8"); also matched by manufacturer ID 1494 in adv data.
+    DeviceType.HONE_AROMA: ["Diffuser-"],
     # "SA_" — Scent Marketing AK sold under other brands (AromaTech
     # Ambience SA_AT600, #29). Normally these are identified by their
     # manufacturer data, but some units advertise none at all: just the
@@ -826,3 +830,35 @@ OIL_ESTIMATE_TYPES = frozenset({
     DeviceType.SCENT_MARKETING_GW_XOR,
     DeviceType.AROMELY_ARO_MAX,
 })
+
+# ---------------------------------------------------------------------------
+# Purohouse "Scent Mate" app — ASCII @BLE text protocol
+# (Hone Aroma pillar, advertises as "Diffuser-A8"; com.purohouse.scentmate)
+# ---------------------------------------------------------------------------
+
+HONE_AROMA_SERVICE_UUID = "0000ff00-0000-1000-8000-00805f9b34fb"
+HONE_AROMA_CHAR_WRITE_UUID = "0000ff02-0000-1000-8000-00805f9b34fb"
+HONE_AROMA_CHAR_NOTIFY_UUID = "0000ff01-0000-1000-8000-00805f9b34fb"
+HONE_AROMA_MFR_ID = 1494  # 0x05D6, seen in the device advertisement
+HONE_AROMA_HEARTBEAT = "@BLE09*"  # device keeps this frame on ff01 while idle
+
+# Command grammar: plain-ASCII frames "@BLE<code><params>*", written as-is to
+# ff02 (the vendor app chunks at <=33 bytes; every frame here is shorter).
+# No checksum, no binary header. Verified live 2026-12-11 against a Hone Aroma
+# pillar: writes ACK at ATT level, correct frames draw ASCII status replies.
+HONE_AROMA_CMD_POWER_OFF = "@BLE000*"
+# Power-on is a three-frame sequence in the vendor app (~300-500 ms apart).
+HONE_AROMA_CMD_POWER_ON = ("@BLE001*", "@BLE02C*", "@BLE043*")
+HONE_AROMA_CMD_LIGHT_OFF = "@BLE040*"
+HONE_AROMA_CMD_LIGHT_ON = "@BLE041*"
+HONE_AROMA_CMD_LIGHT_BREATH = "@BLE042*"
+# Intensity level; the device echoes its state as e.g. "@BLE02M*".
+HONE_AROMA_CMD_INTENSITY_FMT = "@BLE02{}*"
+# Numeric zero-padded grade command (semantics not yet confirmed on device).
+HONE_AROMA_CMD_GRADE_FMT = "@BLE01{}*"
+# Misc: 12 is the vendor app's delayed refresh runnable.
+HONE_AROMA_CMD_REFRESH = "@BLE12*"
+# Time sync: "@BLE09" + time fields + "*"; field order not yet confirmed.
+HONE_AROMA_CMD_TIME_SYNC_PREFIX = "@BLE09"
+# Device -> app status frames: "@BLE02<L|M|H>*" (intensity), "@BLE04x*"
+# (light mode), and "@BLE07…" schedule dumps (see parse_notification).

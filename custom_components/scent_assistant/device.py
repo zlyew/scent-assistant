@@ -55,6 +55,7 @@ from .protocol_ble import (
     AromelyAroMaxProtocol,
     ScentTechProtocol,
     AiDiffuserProtocol,
+    HoneAromaProtocol,
     AromasoundProtocol,
     AftAromaProtocol,
     get_protocol,
@@ -162,6 +163,8 @@ class ScentDiffuserDevice:
         # cached for the lifetime of the connection.
         self._ble_write_response: bool | None = None
         self._ble_lock = asyncio.Lock()
+        # (slot index, intended grade) awaiting the AK dialect verify/fallback
+        self._ak_verify_pending: tuple[int, int] | None = None
         self._ble_disconnect_task: asyncio.Task | None = None
         self._ble_has_synced_time = False
         # NACK replies by sub-command, stamped with a running count so
@@ -367,6 +370,7 @@ class ScentDiffuserDevice:
             DeviceType.AI_DIFFUSER: "AI-Diffuser",
             DeviceType.AROMASOUND: "Aromasound Lilywood",
             DeviceType.AFT_AROMA: "AFT Aroma",
+            DeviceType.HONE_AROMA: "Hone Aroma",
         }
         base = mapping.get(self._device_type, self._device_type.value)
         if isinstance(self._protocol, AromasoundProtocol):
@@ -747,6 +751,25 @@ class ScentDiffuserDevice:
                             "BLE start_notify failed on %s (%s): %s",
                             self._ble_name, self._protocol.notify_char_uuid, err,
                         )
+
+                if isinstance(self._protocol, HoneAromaProtocol):
+                    # Hone Aroma: sync the clock (schedules are
+                    # time-of-day based) and query the per-day schedule
+                    # dumps so HA reflects the unit's internal schedule.
+                    ts = self._protocol.build_time_sync()
+                    if ts:
+                        await self._ble_send(ts)
+                        await asyncio.sleep(0.2)
+                        # Marked here so the generic first-connect sync
+                        # below doesn't send the clock a second time.
+                        self._ble_has_synced_time = True
+                    for frame in self._protocol.build_read_schedule_queries():
+                        await self._ble_send(frame)
+                        await asyncio.sleep(0.15)
+                    # The unit never pushes its charge state on its own —
+                    # it only answers the battery query (@BLE05*), so ask
+                    # for it once per session or the sensor stays empty.
+                    await self._ble_send(self._protocol.build_query())
 
                 # Scent Marketing AK family — PIN 8888 login must precede
                 # every other write, otherwise the device drops them
@@ -1296,7 +1319,7 @@ class ScentDiffuserDevice:
             self._state.has_battery = updates["has_battery"]
             changed = True
         for _flag in (
-            "has_weight", "has_lamp", "has_ota",
+            "has_battery", "has_weight", "has_lamp", "has_ota",
             "has_oil_detect", "has_oil_percent", "oil_low",
             "has_radar", "radar_mode", "radar_level", "radar_settings",
         ):
@@ -1333,6 +1356,8 @@ class ScentDiffuserDevice:
             if _oil_field in updates:
                 setattr(self._state, _oil_field, updates[_oil_field])
                 changed = True
+        if "light_mode" in updates:
+            self._state.light_mode = updates["light_mode"]
         if "light_on" in updates:
             self._state.light_on = updates["light_on"]
             changed = True
@@ -1788,6 +1813,18 @@ class ScentDiffuserDevice:
                 return True
         return False
 
+    async def set_light_mode(self, mode: str) -> bool:
+        """Hone Aroma ambient light: off / on / breath (@BLE040/041/042*)."""
+        proto = self._protocol
+        if not isinstance(proto, HoneAromaProtocol) or not self._ble_address:
+            return False
+        if not await self._ble_execute(proto.build_light_mode(mode)):
+            return False
+        self._state.light_mode = mode
+        self._state.light_on = mode != "off"
+        self._notify_state_changed()
+        return True
+
     async def set_lamp(self, on: bool) -> bool:
         """Toggle auxiliary lamp (Scent Marketing AK lamp-bit, GW DP-11 light)."""
         if not self._ble_address:
@@ -1795,7 +1832,7 @@ class ScentDiffuserDevice:
         proto = self._protocol
         if isinstance(proto, ScentMarketingAkProtocol):
             cmd = proto.build_lamp(on)
-        elif isinstance(proto, ScentMarketingGwProtocol):
+        elif isinstance(proto, (ScentMarketingGwProtocol, HoneAromaProtocol)):
             cmd = proto.build_light(on)
         else:
             return False
@@ -1807,9 +1844,14 @@ class ScentDiffuserDevice:
 
     async def set_level(self, level: int) -> bool:
         """Set Scentiment spray intensity (1-3)."""
-        if not isinstance(self._protocol, ScentimentProtocol) or not self._ble_address:
+        if not self._ble_address:
             return False
-        cmd = self._protocol.build_set_level(level)
+        if isinstance(self._protocol, HoneAromaProtocol):
+            cmd = self._protocol.build_intensity(level)
+        elif isinstance(self._protocol, ScentimentProtocol):
+            cmd = self._protocol.build_set_level(level)
+        else:
+            return False
         if await self._ble_execute(cmd):
             self._state.level = level
             self._notify_state_changed()
@@ -1853,7 +1895,9 @@ class ScentDiffuserDevice:
         if not isinstance(self._protocol, ScentMarketingAkProtocol):
             return False
         # Clamp to the firmware-accepted range. V2 caps at 10, V3 at 20.
-        max_value = 20 if self._protocol.is_v3 else (self._protocol.v2_max_grade or 10)
+        max_value = self._protocol.v2_max_grade or (
+            20 if self._protocol.is_v3 else 10
+        )
         clamped = max(0, min(max_value, int(intensity)))
         self._state.intensity = clamped
         self._notify_state_changed()
@@ -2159,6 +2203,59 @@ class ScentDiffuserDevice:
             self._notify_state_changed()
         return result
 
+    async def _ak_verify_schedule_write(self) -> None:
+        """Confirm an AK V3 schedule write landed; retry in the V2 dialect.
+
+        Kirona Luna units log in as "OK_V3.0" yet ignore the V3 0x2A
+        schedule frame while accepting the V2 16-byte 0x03 one (verified
+        2026-12-11 by slot read-back). Reads are harmless and the retry is
+        idempotent — both attempts carry the same intended grade — so this
+        self-adapts per device without a config switch. The firmware manages
+        the work/pause tail bytes itself on grade writes (verified on
+        Kirona Luna); the tail is inert in Level mode and the Work/Pause
+        Duration entities write it explicitly when used.
+        """
+        index, grade = self._ak_verify_pending
+        self._ak_verify_pending = None
+        proto = self._protocol
+        await asyncio.sleep(0.9)
+        if not await self._ble_connect():
+            return
+        await self._ble_send(bytes([0x83, index]))
+        await asyncio.sleep(0.9)
+        frame = proto._last_slot_read
+        if frame is None or len(frame) < 8 or (frame[1] & 0x0F) != index:
+            return
+        if frame[7] == grade:
+            return
+        _LOGGER.warning(
+            "%s ignored the V3 schedule frame (stored grade %02x, wanted "
+            "%02x); retrying with the V2 dialect",
+            self._ble_name, frame[7], grade,
+        )
+        slot = ScheduleSlot(
+            enabled=True,
+            start_hour=self._state.start_hour,
+            start_minute=self._state.start_minute,
+            end_hour=self._state.end_hour,
+            end_minute=self._state.end_minute,
+        )
+        retry = proto._build_schedule_v2(
+            slot,
+            weekday_mask=self._state.weekday_mask or 0x7F,
+            index=index,
+            intensity=grade,
+            custom_capable=proto._v2_custom is True,
+            custom_mode=False,
+            max_grade=proto.v2_max_grade,
+        )
+        # NOTE: no tail preservation here on purpose. Read-backs prove the
+        # firmware manages the work/pause tail bytes itself on grade writes
+        # (Kirona Luna stored 00 00 78 b4 regardless of what we sent), so
+        # patching them in is illusory. The tail is inert in Level mode;
+        # the Work/Pause Duration entities write it explicitly when used.
+        await self._ble_execute(retry)
+
     async def _write_schedule_to_device(
         self,
         weekday_mask: int | None = None,
@@ -2270,6 +2367,12 @@ class ScentDiffuserDevice:
                     custom_mode=resolved_mode, index=index,
                 )
                 self._state.schedule_custom_mode = resolved_mode
+                if self._protocol.is_v3:
+                    # Some V3-login units (Kirona Luna "OK_V3.0") silently
+                    # ignore the V3 0x2A schedule frame and honour the V2
+                    # 16-byte one instead. Verify by read-back after the
+                    # write and retry in the V2 dialect when needed.
+                    self._ak_verify_pending = (index, level)
             elif isinstance(self._protocol, AromelyAroMaxProtocol):
                 slot = ScheduleSlot(
                     start_hour=s_h, start_minute=s_m, end_hour=e_h, end_minute=e_m,
@@ -2323,6 +2426,11 @@ class ScentDiffuserDevice:
                 return False
 
             if cmd and await self._ble_execute(cmd):
+                if (
+                    self._ak_verify_pending is not None
+                    and isinstance(self._protocol, ScentMarketingAkProtocol)
+                ):
+                    await self._ak_verify_schedule_write()
                 self._notify_state_changed()
                 return True
 

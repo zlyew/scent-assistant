@@ -506,7 +506,15 @@ def _has_refresh_option(entry: config_entries.ConfigEntry) -> bool:
     if entry.data.get(CONF_CONNECTION_MODE, "ble") != "ble":
         return False
     device_type = _entry_device_type(entry)
-    return device_type is not None and get_protocol(device_type).periodic_refresh
+    if device_type is None:
+        return False
+    try:
+        return get_protocol(device_type).periodic_refresh
+    except ValueError:
+        # An unrecognised family must not take down the serialisation of
+        # the whole config-entry list: the settings page subscribes to it
+        # and one throwing entry stalls every open dashboard page.
+        return False
 
 
 def _has_oil_option(entry: config_entries.ConfigEntry) -> bool:
@@ -515,7 +523,10 @@ def _has_oil_option(entry: config_entries.ConfigEntry) -> bool:
         return False
     # The estimate follows one schedule window; a unit holding several
     # independent schedules has no such window.
-    protocol = get_protocol(device_type, name=entry.data.get(CONF_BLE_NAME))
+    try:
+        protocol = get_protocol(device_type, name=entry.data.get(CONF_BLE_NAME))
+    except ValueError:
+        return False
     return getattr(protocol, "slot_count", 1) == 1
 
 

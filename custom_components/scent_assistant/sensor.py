@@ -79,6 +79,15 @@ async def async_setup_entry(
     # AFT Aroma: oil % from the 0xAA device info. It is a countdown the
     # device keeps (reset to 100 with Reset Oil Level after a refill), not
     # a measurement (#48).
+    if device.device_type == DeviceType.HONE_AROMA:
+        # The unit answers "@BLE05*" with battery/charge status; the sensor
+        # appears once the first report sets has_battery.
+        add_when_present(
+            hass, entry, device, async_add_entities,
+            [DiffuserBatterySensor(device, entry)],
+            lambda: device.battery_present,
+        )
+
     if device.device_type == DeviceType.AFT_AROMA:
         entities.append(DiffuserOilSensor(device, entry))
 
