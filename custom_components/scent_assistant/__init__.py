@@ -8,6 +8,7 @@ import voluptuous as vol
 
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_interval
@@ -31,6 +32,7 @@ from .const import (
     CONF_OIL_LOW_THRESHOLD_PERCENT,
     OIL_ESTIMATE_TYPES,
     CONF_MOMENTARY_SECONDS,
+    CONF_HOLD_CONNECTION,
     CONF_REFRESH_INTERVAL,
     BLE_REFRESH_INTERVAL_SECONDS,
     BLE_REFRESH_INTERVAL_MIN_SECONDS,
@@ -94,7 +96,12 @@ SET_SCHEDULE_DEFAULTS = {
     "enabled": True,
 }
 
-SET_SCHEDULE_UNSUPPORTED = {DeviceType.SCENT_TECH, DeviceType.SCENTIMENT, DeviceType.AROMASOUND}
+SET_SCHEDULE_UNSUPPORTED = {
+    DeviceType.SCENT_TECH,
+    DeviceType.SCENTIMENT,
+    DeviceType.AROMASOUND,
+    DeviceType.HONE_AROMA,  # read-only schedule family: no write frame
+}
 
 
 def _refresh_interval(entry: ConfigEntry) -> int:
@@ -175,6 +182,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     device.momentary_seconds = entry.options.get(
         CONF_MOMENTARY_SECONDS, device.momentary_seconds
     )
+    device.hold_connection = bool(
+        entry.options.get(CONF_HOLD_CONNECTION, False)
+    )
+
+    async def _hold_option_updated(
+        hass: HomeAssistant, entry: ConfigEntry
+    ) -> None:
+        """Apply a hold-connection toggle without waiting for a restart.
+
+        The periodic-refresh listener below only exists for devices with
+        periodic refresh; the hold option applies to every entry.
+        """
+        if hass.data[DOMAIN].get(entry.entry_id) is not device:
+            return
+        hold = bool(entry.options.get(CONF_HOLD_CONNECTION, False))
+        if hold == device.hold_connection:
+            return
+        device.hold_connection = hold
+        if not hold:
+            # Stopping the hold releases the link right away instead of
+            # leaving it up until the next command schedules a disconnect.
+            device._schedule_disconnect()
+
+    entry.async_on_unload(entry.add_update_listener(_hold_option_updated))
     if device.supports_periodic_refresh:
         device.refresh_interval = _refresh_interval(entry)
 
@@ -366,16 +397,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             dev.name,
                         )
                         continue
-                await dev.set_schedule(
-                    weekday_mask=weekday_mask,
-                    start_hour=data["start_time"][0],
-                    start_minute=data["start_time"][1],
-                    end_hour=data["end_time"][0],
-                    end_minute=data["end_time"][1],
-                    work_seconds=data["work_seconds"],
-                    pause_seconds=data["pause_seconds"],
-                    enabled=data["enabled"],
-                )
+                try:
+                    await dev.set_schedule(
+                        weekday_mask=weekday_mask,
+                        start_hour=data["start_time"][0],
+                        start_minute=data["start_time"][1],
+                        end_hour=data["end_time"][0],
+                        end_minute=data["end_time"][1],
+                        work_seconds=data["work_seconds"],
+                        pause_seconds=data["pause_seconds"],
+                        enabled=data["enabled"],
+                    )
+                except HomeAssistantError as err:
+                    # One read-only or refusing unit must not abort the
+                    # remaining devices of a multi-diffuser call.
+                    _LOGGER.warning(
+                        "Schedule write skipped on %s: %s", dev.name, err
+                    )
+                    continue
 
         hass.services.async_register(
             DOMAIN,

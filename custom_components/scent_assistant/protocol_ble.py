@@ -108,7 +108,7 @@ from .const import (
     HONE_AROMA_SERVICE_UUID, HONE_AROMA_CHAR_WRITE_UUID, HONE_AROMA_CHAR_NOTIFY_UUID,
     HONE_AROMA_HEARTBEAT, HONE_AROMA_CMD_POWER_OFF, HONE_AROMA_CMD_POWER_ON,
     HONE_AROMA_CMD_LIGHT_OFF, HONE_AROMA_CMD_LIGHT_ON, HONE_AROMA_CMD_LIGHT_BREATH,
-    HONE_AROMA_CMD_INTENSITY_FMT, HONE_AROMA_CMD_REFRESH, HONE_AROMA_MFR_ID,
+    HONE_AROMA_CMD_INTENSITY_FMT, HONE_AROMA_MFR_ID,
 )
 
 import json
@@ -296,6 +296,12 @@ class BleProtocol(ABC):
     # (one AK V3 variant does, #8).
     periodic_refresh: bool = False
 
+    # Whether the family has a schedule-write frame at all. Families
+    # without one (Hone Aroma, Scentiment, ScentTech, Aromasound) keep
+    # their schedule read-only: schedule entities must refuse edits
+    # loudly instead of accepting a write that goes nowhere.
+    supports_schedule_write: bool = False
+
     @abstractmethod
     def build_power(self, on: bool) -> bytes:
         """Build power on/off command."""
@@ -338,6 +344,7 @@ class TuyaBleProtocol(BleProtocol):
     """Tuya BLE protocol for ShinePick-style diffusers."""
 
     device_type = DeviceType.TUYA_BLE
+    supports_schedule_write = True
 
     @staticmethod
     def _checksum(data: bytes) -> int:
@@ -458,6 +465,7 @@ class AromaLinkBleProtocol(BleProtocol):
     """Custom BLE protocol for Aroma-Link diffusers."""
 
     device_type = DeviceType.AROMA_LINK
+    supports_schedule_write = True
     # Oil level (52 1E) and the work-info block (52 0A) are answered only
     # on request — the device never pushes them — so without a periodic
     # refresh those sensors freeze at whatever the setup query returned.
@@ -931,6 +939,7 @@ class AromelyAroMaxProtocol(BleProtocol):
     """
 
     device_type = DeviceType.AROMELY_ARO_MAX
+    supports_schedule_write = True
     service_uuid = AROMELY_SERVICE_UUID
     write_char_uuid = AROMELY_CHAR_WRITE_UUID
     notify_char_uuid = AROMELY_CHAR_NOTIFY_UUID
@@ -1380,6 +1389,7 @@ class ScentMarketingAkProtocol(BleProtocol):
     """
 
     device_type = DeviceType.SCENT_MARKETING_AK
+    supports_schedule_write = True
     service_uuid = SM_AK_SERVICE_UUID
     write_char_uuid = SM_AK_CHAR_UUID
     notify_char_uuid = SM_AK_CHAR_UUID
@@ -2273,6 +2283,7 @@ class ScentMarketingGwProtocol(BleProtocol):
     """
 
     device_type = DeviceType.SCENT_MARKETING_GW
+    supports_schedule_write = True
     service_uuid = SM_GW_SERVICE_UUID
     write_char_uuid = SM_GW_WRITE_UUID
     notify_char_uuid = SM_GW_NOTIFY_UUID
@@ -3121,6 +3132,7 @@ class AiDiffuserProtocol(BleProtocol):
     """
 
     device_type = DeviceType.AI_DIFFUSER
+    supports_schedule_write = True
     service_uuid = AI_DIFFUSER_SERVICE_UUID
     write_char_uuid = AI_DIFFUSER_CHAR_UUID
     notify_char_uuid = AI_DIFFUSER_CHAR_UUID
@@ -3809,6 +3821,7 @@ class AftAromaProtocol(BleProtocol):
     """
 
     device_type = DeviceType.AFT_AROMA
+    supports_schedule_write = True
     service_uuid = AFT_SERVICE_UUID
     write_char_uuid = AFT_CHAR_WRITE_UUID
     notify_char_uuid = AFT_CHAR_NOTIFY_UUID
@@ -4273,11 +4286,6 @@ class HoneAromaProtocol(BleProtocol):
             HONE_AROMA_CMD_LIGHT_ON if on else HONE_AROMA_CMD_LIGHT_OFF
         ).encode("ascii")
 
-    def build_read_schedule_queries(self) -> list[bytes]:
-        # "@BLE08<day>*" makes the unit answer with a "@BLE07<day>" dump
-        # (vendor setTiming() loop); that is the schedule read-back.
-        return [f"@BLE08{n}*".encode("ascii") for n in range(7)]
-
     def build_time_sync(self, now: datetime | None = None) -> bytes | None:
         # Vendor builder (k2/e.java, jadx 1.5.7): "@BLE09" + year, month,
         # day, hour, minute, second as decimal ASCII (2-digit padded,
@@ -4323,8 +4331,13 @@ class HoneAromaProtocol(BleProtocol):
             charge = {"0": "discharging", "1": "charging", "2": "full"}.get(text[6])
             if charge is not None:
                 out["charge_state"] = charge
-            if len(text) >= 11 and text[7:10].isdigit():
-                out["battery"] = int(text[7:10])
+            # The pct is 1-3 digits ("85", "088"): take everything between
+            # the charge digit and the terminator instead of a fixed slice —
+            # a 2-digit reply (@BLE05085*, 10 chars) used to be dropped,
+            # leaving the sensor unavailable while charge state arrived.
+            pct = text[7:-1] if text.endswith("*") else text[7:]
+            if pct.isdigit():
+                out["battery"] = int(pct)
             return out
         if text.startswith("@BLE03") and len(text) == 8 and text[6] in "012":
             # Ambient-light state push: "@BLE03<0|1|2>*" (0 off, 1 on,
@@ -4350,6 +4363,10 @@ class HoneAromaProtocol(BleProtocol):
 
         Layout after the prefix: one count digit at index 13, then count
         10-char slots of [8|0 enabled][1|2|3 grade][HH][MM][HH][MM] in hex.
+
+        Kept for unsolicited "@BLE07" pushes: the family's schedule is
+        read-only and the connect path deliberately never queries the
+        dumps, so there is no production caller that requests them.
         """
         if len(text) < 15:
             return {}

@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 
 from homeassistant.components.switch import SwitchEntity
+from homeassistant.const import EntityCategory
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -45,7 +46,9 @@ async def async_setup_entry(
         add_when_present(
             hass, entry, device, async_add_entities,
             [DiffuserFanSwitch(device, entry)],
-            lambda: device.fan_present,
+            lambda: device.fan_present
+            and not device.ak_cy_variant
+            and not entry.data.get(CONF_AK_CY),
         )
 
     # Scent Marketing devices expose extra controls when running on BLE.
@@ -101,8 +104,10 @@ def _add_ak_lock_and_lamp(
     and removed once a unit turns out to be CY; that is remembered in the
     config entry, and they are not created again.
     """
-    # Fan goes too: the CY units in the field are pure diffusers
-    # (Kirona Luna) with no fan wired up at all.
+    # Fan goes too: the CY-tagged units in the field (Kirona Scent A974
+    # family, CY_V3.0 login) are pure diffusers with no fan wired up.
+    # Kirona Luna logs in OK_V3.0 and its fan wiring is unconfirmed; if it
+    # turns out fanless, gate on whatever Luna reports instead.
     unique_ids = {
         f"{device.unique_id}_lock",
         f"{device.unique_id}_lamp",
@@ -249,6 +254,8 @@ class DiffuserScheduleSwitch(_PendingSwitch):
     _attr_has_entity_name = True
     _attr_name = "Program"
     _attr_icon = "mdi:calendar-clock"
+    # Schedule plumbing: hidden by default, owners drive it from HA.
+    _attr_entity_category = EntityCategory.CONFIG
 
     def __init__(self, device: ScentDiffuserDevice, entry: ConfigEntry) -> None:
         self._device = device

@@ -278,16 +278,22 @@ class ScentMarketingIntensityNumber(NumberEntity):
     _attr_has_entity_name = True
     _attr_name = "Intensity"
     _attr_icon = "mdi:speedometer"
+    # Discrete integer grades: a box input, not a slider.
+    _attr_mode = NumberMode.BOX
     _attr_native_min_value = 0
     _attr_native_step = 1
-    _attr_mode = NumberMode.SLIDER
+
+    @property
+    def mode(self) -> NumberMode:
+        # A narrow grade ceiling (Kirona reports 3) wants a crisp box;
+        # the slider earns its keep only on the wide 0-20 V3 range.
+        return NumberMode.SLIDER if self.native_max_value > 5 else NumberMode.BOX
 
     @property
     def native_max_value(self) -> float:
         # Grade ceiling from the unit's slot-1 capability byte when known
         # (Kirona Luna reports 3), else the protocol-version default.
-        proto = getattr(self._device, "_protocol", None)
-        return float(getattr(proto, "v2_max_grade", None) or 20)
+        return self._device.intensity_ceiling
 
     def __init__(self, device: ScentDiffuserDevice, entry: ConfigEntry) -> None:
         self._device = device
@@ -315,7 +321,7 @@ class ScentMarketingIntensityNumber(NumberEntity):
 
 
 class ScentimentLevelNumber(NumberEntity):
-    """Spray intensity level (Scentiment, 1-3)."""
+    """Spray intensity level (Scentiment, Hone Aroma: 1-3)."""
 
     _attr_has_entity_name = True
     _attr_name = "Level"
@@ -323,7 +329,11 @@ class ScentimentLevelNumber(NumberEntity):
     _attr_native_min_value = 1
     _attr_native_max_value = 3
     _attr_native_step = 1
-    _attr_mode = NumberMode.SLIDER
+
+    @property
+    def mode(self) -> NumberMode:
+        # Three discrete grades: a box, not a slider.
+        return NumberMode.BOX
 
     def __init__(self, device: ScentDiffuserDevice, entry: ConfigEntry) -> None:
         self._device = device

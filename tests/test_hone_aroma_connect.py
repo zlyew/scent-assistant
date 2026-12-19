@@ -32,7 +32,7 @@ class FakeClient:
 class HoneAromaConnectSequenceTests(unittest.TestCase):
     def _connect(self):
         device = Device(
-            ble_address="63:92:a8:e3:77:22",
+            ble_address="02:00:00:00:00:0B",
             ble_name="Diffuser-A8",
             device_type=DeviceType.HONE_AROMA,
         )
@@ -60,19 +60,21 @@ class HoneAromaConnectSequenceTests(unittest.TestCase):
             ok = asyncio.run(device._ble_connect())
         return device, ok, sent
 
-    def test_session_opens_with_clock_then_schedules_then_battery(self):
+    def test_session_opens_with_clock_then_battery(self):
         device, ok, sent = self._connect()
         self.assertTrue(ok)
         proto = device._protocol
         # Clock first: schedules are time-of-day based on the unit.
-        self.assertEqual(sent[0], proto.build_time_sync())
-        # Then one dump query per weekday.
-        self.assertEqual(sent[1:8], list(proto.build_read_schedule_queries()))
-        self.assertEqual(len(sent[1:8]), 7)
-        # ...and the battery query last: the unit never pushes charge
-        # state on its own, so without it the sensor stays empty.
+        # Prefix/suffix, not equality: build_time_sync stamps datetime.now()
+        # and a second boundary between connect and assert would flake.
+        self.assertTrue(sent[0].startswith(b"@BLE09"))
+        self.assertTrue(sent[0].endswith(b"*"))
+        # The battery query last: the unit never pushes charge state on
+        # its own, so without it the sensor stays empty.
         self.assertEqual(sent[-1], proto.build_query())
         self.assertEqual(sent[-1], b"@BLE05*")
+        # Schedule dumps are NOT queried: read-only family, no consumer.
+        self.assertEqual([f for f in sent if f.startswith(b"@BLE08")], [])
 
     def test_clock_is_not_sent_twice_in_one_session(self):
         _, ok, sent = self._connect()

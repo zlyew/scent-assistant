@@ -37,6 +37,20 @@ class Entity:
         return getattr(self, "_attr_unique_id", None)
 
 
+class _StubConfigFlow:
+    """Base stand-in: the flows under test never call into HA."""
+
+    def __init_subclass__(cls, **kwargs):
+        # HA's ConfigFlow accepts a domain= keyword at class creation.
+        super().__init_subclass__()
+
+    def async_create_entry(self, data=None, **kwargs):
+        return {"type": "create_entry", "data": data}
+
+    def async_show_form(self, **kwargs):
+        return {"type": "form", **kwargs}
+
+
 def load_modules():
     """Import complete production files without starting the integration."""
     stubs = {}
@@ -53,11 +67,19 @@ def load_modules():
 
     module("bleak", BleakClient=forbidden_io, BleakScanner=forbidden_io,
            BleakError=BleakError)
+    # voluptuous is only used to build flow forms; the stubs keep the
+    # validators inert so config_flow imports and its options path runs.
+    _pass = lambda *a, **k: (a[0] if a else None)
+    module("voluptuous", Required=_pass, Optional=_pass, All=_pass,
+           Coerce=_pass, Range=_pass, Schema=_pass)
     module("bleak_retry_connector", establish_connection=forbidden_io)
     module("aiohttp", ClientSession=forbidden_io)
     module("homeassistant")
     module("homeassistant.components")
-    module("homeassistant.components.bluetooth")
+    module("homeassistant.components.bluetooth",
+           BluetoothServiceInfoBleak=object,
+           async_ble_device_from_address=forbidden_io,
+           async_discovered_service_info=forbidden_io)
     for name, entity_name in (
         ("binary_sensor", "BinarySensorEntity"), ("button", "ButtonEntity"),
         ("number", "NumberEntity"), ("select", "SelectEntity"),
@@ -78,7 +100,8 @@ def load_modules():
     stubs["homeassistant.components.sensor"].SensorStateClass = SimpleNamespace(
         MEASUREMENT="measurement"
     )
-    module("homeassistant.config_entries", ConfigEntry=object)
+    module("homeassistant.config_entries", ConfigEntry=object,
+           ConfigFlow=_StubConfigFlow, OptionsFlow=_StubConfigFlow)
     module(
         "homeassistant.const",
         EntityCategory=SimpleNamespace(CONFIG="config", DIAGNOSTIC="diagnostic"),
@@ -119,7 +142,7 @@ def load_modules():
     stubs[package] = root
     names = ("const", "protocol_ble", "device", "timer_entity",
              "number", "select", "sensor", "switch", "time",
-             "estimated_oil")
+             "estimated_oil", "config_flow")
     with patch.dict(sys.modules, stubs):
         return SimpleNamespace(**{
             name: import_module(f"{package}.{name}") for name in names

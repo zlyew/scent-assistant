@@ -840,6 +840,15 @@ HONE_AROMA_SERVICE_UUID = "0000ff00-0000-1000-8000-00805f9b34fb"
 HONE_AROMA_CHAR_WRITE_UUID = "0000ff02-0000-1000-8000-00805f9b34fb"
 HONE_AROMA_CHAR_NOTIFY_UUID = "0000ff01-0000-1000-8000-00805f9b34fb"
 HONE_AROMA_MFR_ID = 1494  # 0x05D6, seen in the device advertisement
+
+# Product names owners actually use, keyed by the model code embedded in
+# the BLE name (A974_...). The OEM family string stays available on the
+# detected-family diagnostic sensor.
+PRODUCT_NAMES = {"A974": "Kirona Scent"}
+
+# Per-entry opt-in: keep the BLE link open after commands instead of
+# releasing it after idle (Yale-style hold; see the options flow).
+CONF_HOLD_CONNECTION = "hold_connection"
 HONE_AROMA_HEARTBEAT = "@BLE09*"  # device keeps this frame on ff01 while idle
 
 # Command grammar: plain-ASCII frames "@BLE<code><params>*", written as-is to
@@ -854,11 +863,5 @@ HONE_AROMA_CMD_LIGHT_ON = "@BLE041*"
 HONE_AROMA_CMD_LIGHT_BREATH = "@BLE042*"
 # Intensity level; the device echoes its state as e.g. "@BLE02M*".
 HONE_AROMA_CMD_INTENSITY_FMT = "@BLE02{}*"
-# Numeric zero-padded grade command (semantics not yet confirmed on device).
-HONE_AROMA_CMD_GRADE_FMT = "@BLE01{}*"
-# Misc: 12 is the vendor app's delayed refresh runnable.
-HONE_AROMA_CMD_REFRESH = "@BLE12*"
-# Time sync: "@BLE09" + time fields + "*"; field order not yet confirmed.
-HONE_AROMA_CMD_TIME_SYNC_PREFIX = "@BLE09"
 # Device -> app status frames: "@BLE02<L|M|H>*" (intensity), "@BLE04x*"
 # (light mode), and "@BLE07…" schedule dumps (see parse_notification).

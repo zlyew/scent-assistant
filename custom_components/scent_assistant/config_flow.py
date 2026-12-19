@@ -28,6 +28,7 @@ from .const import (
     CONF_CONNECTION_MODE,
     CONF_GW_PASSWORD,
     CONF_REFRESH_INTERVAL,
+    CONF_HOLD_CONNECTION,
     BLE_REFRESH_INTERVAL_SECONDS,
     BLE_REFRESH_INTERVAL_MIN_SECONDS,
     CONF_AFT_PIN,
@@ -544,6 +545,10 @@ class ScentDiffuserOptionsFlow(config_entries.OptionsFlow):
         oil = _has_oil_option(self._entry)
         if user_input is not None:
             options = dict(self._entry.options)
+            if self._entry.data.get(CONF_CONNECTION_MODE, "ble") == "ble":
+                # The schema only renders the toggle for BLE entries; writing
+                # the key unconditionally KeyErrors on cloud submissions.
+                options[CONF_HOLD_CONNECTION] = bool(user_input[CONF_HOLD_CONNECTION])
             if refresh:
                 options.pop(CONF_REFRESH_INTERVAL, None)
                 interval = user_input[CONF_REFRESH_INTERVAL]
@@ -589,4 +594,10 @@ class ScentDiffuserOptionsFlow(config_entries.OptionsFlow):
                 default=float(current_options.get(
                     CONF_OIL_LOW_THRESHOLD_PERCENT, DEFAULT_OIL_LOW_THRESHOLD_PERCENT)),
             )] = vol.All(vol.Coerce(float), vol.Range(min=0, max=100))
+        if self._entry.data.get(CONF_CONNECTION_MODE, "ble") == "ble":
+            # Cloud entries have no Bluetooth link to hold.
+            schema[vol.Required(
+                CONF_HOLD_CONNECTION,
+                default=bool(current_options.get(CONF_HOLD_CONNECTION, False)),
+            )] = bool
         return self.async_show_form(step_id="init", data_schema=vol.Schema(schema))

@@ -45,6 +45,22 @@ class HoneAromaProtocolTest(unittest.TestCase):
             self.p.parse_notification(b"@BLE050088*"),
             {"has_battery": True, "charge_state": "discharging", "battery": 88},
         )
+        # 2-digit percent (10-char reply) parses too: the live pillar showed
+        # charge state but an unavailable battery while this slice was fixed.
+        self.assertEqual(
+            self.p.parse_notification(b"@BLE05085*"),
+            {"has_battery": True, "charge_state": "discharging", "battery": 85},
+        )
+        # Variable-length pct is the rule, not the exception: 1-digit and
+        # 3-digit (incl. 100) shapes must parse as well.
+        self.assertEqual(
+            self.p.parse_notification(b"@BLE0505*"),
+            {"has_battery": True, "charge_state": "discharging", "battery": 5},
+        )
+        self.assertEqual(
+            self.p.parse_notification(b"@BLE050100*"),
+            {"has_battery": True, "charge_state": "discharging", "battery": 100},
+        )
         self.assertEqual(
             self.p.parse_notification(b"@BLE050*"),
             {"has_battery": True, "charge_state": "discharging"},
@@ -68,10 +84,6 @@ class HoneAromaProtocolTest(unittest.TestCase):
         self.assertTrue(ts.startswith(b"@BLE09"))
         self.assertTrue(ts.endswith(b"*"))
         self.assertEqual(len(ts), 6 + 14 + 1)
-        qs = self.p.build_read_schedule_queries()
-        self.assertEqual(len(qs), 7)
-        self.assertEqual(qs[0], b"@BLE080*")
-        self.assertEqual(qs[6], b"@BLE086*")
 
     def test_query_is_battery_read(self):
         self.assertEqual(self.p.build_query(), b"@BLE05*")

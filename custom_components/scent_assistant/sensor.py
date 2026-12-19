@@ -76,18 +76,22 @@ async def async_setup_entry(
             lambda: device.radar_present,
         )
 
-    # AFT Aroma: oil % from the 0xAA device info. It is a countdown the
-    # device keeps (reset to 100 with Reset Oil Level after a refill), not
-    # a measurement (#48).
     if device.device_type == DeviceType.HONE_AROMA:
-        # The unit answers "@BLE05*" with battery/charge status; the sensor
-        # appears once the first report sets has_battery.
+        # The unit answers "@BLE05*" with battery/charge status. The
+        # entities exist from setup (has_battery starts as None, so the
+        # gate is open); their state stays unknown until the first reply,
+        # and the percentage only arrives on push frames carrying it. The
+        # charge-state entity carries the discharging/charging/full half.
         add_when_present(
             hass, entry, device, async_add_entities,
-            [DiffuserBatterySensor(device, entry)],
+            [DiffuserBatterySensor(device, entry),
+             DiffuserChargeStateSensor(device, entry)],
             lambda: device.battery_present,
         )
 
+    # AFT Aroma: oil % from the 0xAA device info. It is a countdown the
+    # device keeps (reset to 100 with Reset Oil Level after a refill), not
+    # a measurement (#48).
     if device.device_type == DeviceType.AFT_AROMA:
         entities.append(DiffuserOilSensor(device, entry))
 
@@ -160,7 +164,7 @@ class DiffuserStatusSensor(SensorEntity):
 
 
 class DiffuserBatterySensor(SensorEntity):
-    """Battery level (Scentiment only)."""
+    """Battery level (Scentiment, Aroma-Link, Hone Aroma)."""
 
     _attr_has_entity_name = True
     _attr_name = "Battery"
@@ -189,7 +193,8 @@ class DiffuserBatterySensor(SensorEntity):
 
 
 class DiffuserChargeStateSensor(SensorEntity):
-    """Scentiment charge state: discharging / charging / full (#42)."""
+    """Charge state: discharging / charging / full (Scentiment, #42;
+    Hone Aroma answers it with the @BLE05 battery frame)."""
 
     _attr_has_entity_name = True
     _attr_name = "Charge state"
@@ -556,6 +561,7 @@ class DiffuserDetectionDiagnostic(SensorEntity):
             "model": self._device.model_name,
             "firmware_version": self._device.state.firmware_version,
             "password_required": self._device.state.password_required,
+            "cy_variant": self._device.ak_cy_variant,
         }
 
 

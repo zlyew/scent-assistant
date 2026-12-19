@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 
 from homeassistant.components.button import ButtonEntity
+from homeassistant.const import EntityCategory
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -112,6 +113,8 @@ class TimeSyncButton(ButtonEntity):
     _attr_has_entity_name = True
     _attr_name = "Sync Time"
     _attr_icon = "mdi:clock-check"
+    # Maintenance surface, not a daily control: hidden by default.
+    _attr_entity_category = EntityCategory.CONFIG
 
     def __init__(self, device: ScentDiffuserDevice, entry: ConfigEntry) -> None:
         self._device = device
@@ -139,6 +142,8 @@ class RefreshSchedulesButton(ButtonEntity):
     _attr_has_entity_name = True
     _attr_name = "Refresh schedules"
     _attr_icon = "mdi:refresh"
+    # Maintenance surface, not a daily control: hidden by default.
+    _attr_entity_category = EntityCategory.CONFIG
 
     def __init__(self, device: ScentDiffuserDevice, entry: ConfigEntry) -> None:
         self._device = device

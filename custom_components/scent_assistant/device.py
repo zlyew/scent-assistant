@@ -21,6 +21,7 @@ from homeassistant.exceptions import HomeAssistantError
 import homeassistant.helpers.device_registry as dr
 
 from .const import (
+    PRODUCT_NAMES,
     DOMAIN,
     DeviceType,
     BLE_CONNECT_WARNING_REPEAT_SECONDS,
@@ -345,6 +346,30 @@ class ScentDiffuserDevice:
         """When the device last pushed a state-changing notification."""
         return self._ble_last_update
 
+    # Yale-style opt-in (options flow): keep the BLE link open after
+    # commands instead of releasing it after idle. Costs battery on
+    # cell-powered units and blocks the vendor app while held.
+    hold_connection: bool = False
+
+    @property
+    def schedule_write_supported(self) -> bool:
+        """Whether this family has a schedule-write frame at all."""
+        return bool(getattr(self._protocol, "supports_schedule_write", False))
+
+    @property
+    def intensity_ceiling(self) -> float:
+        """Grade ceiling for intensity entities.
+
+        Protocol-reported (`v2_max_grade`) when known; otherwise the
+        firmware-family default — V2 caps at 10, V3 at 20 (same fallback
+        `ScentMarketingAkProtocol` itself uses when clamping a read-back
+        grade, see protocol_ble.py). Keeping both in the same place also
+        means `set_intensity`'s write-time clamp never disagrees with the
+        ceiling this entity's slider shows.
+        """
+        default = 20 if getattr(self._protocol, "is_v3", False) else 10
+        return float(getattr(self._protocol, "v2_max_grade", None) or default)
+
     @property
     def supports_periodic_refresh(self) -> bool:
         """BLE device whose protocol asked for a timed refresh."""
@@ -377,12 +402,35 @@ class ScentDiffuserDevice:
             return f"Aromasound {self._protocol.model.name}"
         if self._device_type == DeviceType.AROMA_LINK and self._state.model_code:
             base = f"{base} {self._state.model_code}"
+        if self._device_type == DeviceType.SCENT_MARKETING_AK:
+            # Owners know these units by product name (Kirona Scent), not
+            # by the OEM family; the family stays on the detected-family
+            # diagnostic sensor. Unmapped codes keep family + code.
+            code = self._state.model_code or self._ble_model_code()
+            product = PRODUCT_NAMES.get(code or "")
+            if product:
+                base = product
+            elif code:
+                base = f"{base} {code}"
+            if self.ak_cy_variant:
+                base = f"{base} (CY)"
         # Append the PID when known — different OEMs share the same family
         # but have distinct PIDs, useful for triage.
         pid = self._sm_metadata.get("pid")
         if pid is not None:
             return f"{base} — PID {pid}"
         return base
+
+    def _ble_model_code(self) -> str | None:
+        """Model code embedded in the BLE name, e.g. A974_000F8D50."""
+        head = (self._ble_name or "").split("_")[0]
+        # Brand prefixes (SA_...) are not model codes: require a digit so
+        # "A974" qualifies and "SA" does not.
+        return head if (
+            head.isalnum()
+            and 3 <= len(head) <= 8
+            and any(ch.isdigit() for ch in head)
+        ) else None
 
     @property
     def device_info(self) -> dict:
@@ -754,8 +802,11 @@ class ScentDiffuserDevice:
 
                 if isinstance(self._protocol, HoneAromaProtocol):
                     # Hone Aroma: sync the clock (schedules are
-                    # time-of-day based) and query the per-day schedule
-                    # dumps so HA reflects the unit's internal schedule.
+                    # time-of-day based). The per-day schedule dumps are
+                    # NOT queried: the family's schedule is read-only by
+                    # design (managed on the device / vendor app) and no
+                    # consumer applies them, so querying them each session
+                    # only cost frames.
                     ts = self._protocol.build_time_sync()
                     if ts:
                         await self._ble_send(ts)
@@ -763,9 +814,6 @@ class ScentDiffuserDevice:
                         # Marked here so the generic first-connect sync
                         # below doesn't send the clock a second time.
                         self._ble_has_synced_time = True
-                    for frame in self._protocol.build_read_schedule_queries():
-                        await self._ble_send(frame)
-                        await asyncio.sleep(0.15)
                     # The unit never pushes its charge state on its own —
                     # it only answers the battery query (@BLE05*), so ask
                     # for it once per session or the sensor stays empty.
@@ -782,6 +830,9 @@ class ScentDiffuserDevice:
                 # than starting from a blank optimistic guess.
                 if isinstance(self._protocol, ScentMarketingAkProtocol):
                     self._protocol.reset_login_state()
+                    # A verification left over from a previous session must
+                    # not ride into this one.
+                    self._ak_verify_pending = None
                     try:
                         await self._ble_send(self._protocol.build_login_primary())
                         # Give the device time to respond — the
@@ -1086,6 +1137,8 @@ class ScentDiffuserDevice:
 
     def _schedule_disconnect(self) -> None:
         """Schedule BLE disconnect after idle period."""
+        if self.hold_connection:
+            return
         if self._ble_disconnect_task and not self._ble_disconnect_task.done():
             self._ble_disconnect_task.cancel()
         self._ble_disconnect_task = asyncio.ensure_future(self._delayed_disconnect())
@@ -1093,6 +1146,10 @@ class ScentDiffuserDevice:
     async def _delayed_disconnect(self) -> None:
         """Disconnect BLE after idle timeout."""
         await asyncio.sleep(BLE_IDLE_DISCONNECT_SECONDS)
+        if self.hold_connection:
+            # The option was switched on after the task was scheduled;
+            # the link stays open after all.
+            return
         async with self._ble_lock:
             await self._teardown_ble_client(reason="idle")
 
@@ -1315,9 +1372,6 @@ class ScentDiffuserDevice:
         if "has_fan" in updates:
             self._state.has_fan = updates["has_fan"]
             changed = True
-        if "has_battery" in updates:
-            self._state.has_battery = updates["has_battery"]
-            changed = True
         for _flag in (
             "has_battery", "has_weight", "has_lamp", "has_ota",
             "has_oil_detect", "has_oil_percent", "oil_low",
@@ -1358,6 +1412,7 @@ class ScentDiffuserDevice:
                 changed = True
         if "light_mode" in updates:
             self._state.light_mode = updates["light_mode"]
+            changed = True
         if "light_on" in updates:
             self._state.light_on = updates["light_on"]
             changed = True
@@ -1832,7 +1887,7 @@ class ScentDiffuserDevice:
         proto = self._protocol
         if isinstance(proto, ScentMarketingAkProtocol):
             cmd = proto.build_lamp(on)
-        elif isinstance(proto, (ScentMarketingGwProtocol, HoneAromaProtocol)):
+        elif isinstance(proto, ScentMarketingGwProtocol):
             cmd = proto.build_light(on)
         else:
             return False
@@ -1872,6 +1927,7 @@ class ScentDiffuserDevice:
         firmware treats the schedule-enabled bit and the power
         concept as the same toggle.
         """
+        self._require_schedule_write()
         if not isinstance(self._protocol, ScentMarketingAkProtocol):
             return False
         if not self._protocol.is_v3:
@@ -1894,11 +1950,9 @@ class ScentDiffuserDevice:
         """
         if not isinstance(self._protocol, ScentMarketingAkProtocol):
             return False
-        # Clamp to the firmware-accepted range. V2 caps at 10, V3 at 20.
-        max_value = self._protocol.v2_max_grade or (
-            20 if self._protocol.is_v3 else 10
-        )
-        clamped = max(0, min(max_value, int(intensity)))
+        # Clamp to the same ceiling the Number entity's slider uses, so a
+        # value the UI lets you pick is never silently reduced on write.
+        clamped = max(0, min(int(self.intensity_ceiling), int(intensity)))
         self._state.intensity = clamped
         self._notify_state_changed()
         # Push the current schedule with the new intensity so the change
@@ -2069,6 +2123,7 @@ class ScentDiffuserDevice:
         lets the user pin the mode directly without nudging a duration or the
         intensity (@Mins95's UX request, #8).
         """
+        self._require_schedule_write()
         if not isinstance(self._protocol, ScentMarketingAkProtocol):
             return False
         if not self.schedule_modes_supported:
@@ -2122,6 +2177,7 @@ class ScentDiffuserDevice:
         Mon-Fri week into every day, and switched an AK unit running a
         Level from the device table to Custom.
         """
+        self._require_schedule_write()
         if isinstance(self._protocol, AiDiffuserProtocol):
             return await self._set_ai_diffuser_active_slot(
                 start_minute=start_hour * 60 + start_minute,
@@ -2157,6 +2213,7 @@ class ScentDiffuserDevice:
         enabled: bool | None = None,
     ) -> bool:
         """Set a full schedule on the device."""
+        self._require_schedule_write()
         if self.schedule_slot_count > 1:
             # The schedule in use: record and, if asked, its enable flag.
             changes: dict = {
@@ -2255,6 +2312,20 @@ class ScentDiffuserDevice:
         # patching them in is illusory. The tail is inert in Level mode;
         # the Work/Pause Duration entities write it explicitly when used.
         await self._ble_execute(retry)
+
+    def _require_schedule_write(self) -> None:
+        """Refuse schedule writes on families that have no write frame.
+
+        Without this a time-entity edit on a read-only unit (Hone Aroma,
+        Scentiment, ...) returns False silently: the entity rolls back on
+        the next state push, which may never come, so the UI keeps showing
+        a value the device never received.
+        """
+        if not getattr(self._protocol, "supports_schedule_write", False):
+            raise HomeAssistantError(
+                f"{self.model_name} schedules are read-only; HA cannot "
+                "write them — edit the schedule on the device instead"
+            )
 
     async def _write_schedule_to_device(
         self,
